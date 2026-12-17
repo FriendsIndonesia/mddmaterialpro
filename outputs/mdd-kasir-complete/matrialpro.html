@@ -860,7 +860,7 @@ const MDDReadCache = (() => {
       const PENDING_SYNC_STORAGE_KEY = "mdd_pending_sync_v1";
       const SYNC_ENVIRONMENT = new URLSearchParams(location.search).get("environment") === "staging" ? "staging" : "production";
       const STAGING_ENDPOINT_KEY = "mdd_sync_v2_staging_endpoint";
-      const APP_VERSION = 192;
+      const APP_VERSION = 193;
 /* One audited pre-write stock rejection. Never a general conflict reset. */
 const MDDRecovery176 = (() => {
   const command = '4b56f78e-6945-4947-a7fe-4b78f0318d29';
@@ -1559,11 +1559,18 @@ const MDDRecovery176 = (() => {
           setBackendSyncBanner("danger", "WRITE BLOCKED • perubahan tidak dikirim karena terdeteksi antrean abnormal");
           return Promise.reject(error);
         }
+        const stockProductIds = new Set(operations.filter(op => op.type === "stock_delta")
+          .map(op => String(op.payload?.productId || op.entityId || "")));
+        const blockedProduct = stockProductIds.size ? syncOutbox.list(["conflict"], 100000).then(rows =>
+          rows.find(op => op.type === "stock_delta" && stockProductIds.has(String(op.payload?.productId || op.entityId || "")))) : Promise.resolve(null);
         if (!operations.length) {
           operationSnapshot = candidateSnapshot;
           return Promise.resolve([]);
         }
-        return syncOutbox.putMany(operations).then(() => {
+        return blockedProduct.then(blocked => {
+          if (blocked) throw Object.assign(new Error("Stok produk ini masih memiliki perubahan yang ditolak server. Periksa Perubahan sebelum menginput ulang."), { stockConflict: true });
+          return syncOutbox.putMany(operations);
+        }).then(() => {
           // v147: snapshot hanya boleh maju setelah seluruh operasi benar-benar
           // committed ke transaksi IndexedDB. Jika putMany gagal, diff berikutnya
           // tetap dapat membentuk ulang operasi yang belum durable.
@@ -1608,7 +1615,7 @@ const MDDRecovery176 = (() => {
           operationSnapshot = JSON.parse(JSON.stringify(beforeCommand));
           persistStateCacheAfterDurableWrite();
           try { renderAll(); } catch (renderError) { console.warn("SAVE_ROLLBACK_RENDER", renderError); }
-          setBackendSyncBanner("danger", "SIMPAN DIBATALKAN • penyimpanan aman perangkat gagal, perubahan dikembalikan");
+          setBackendSyncBanner("danger", error?.stockConflict ? "SIMPAN DIBATALKAN • konflik stok produk belum diperiksa; input baru dikembalikan" : "SIMPAN DIBATALKAN • penyimpanan aman perangkat gagal, perubahan dikembalikan");
           throw error;
         }
         // History and localStorage are not the transaction commit boundary.
@@ -1932,7 +1939,15 @@ const MDDRecovery176 = (() => {
         if (conflicts.length) {
           const audited = conflicts.some(row => row.commandId === MDDRecovery176.command || row.commandId === MDDRecovery176.command + "-r176");
           const detail = audited && recovery178Status ? ` • ${recovery178Status}` : "";
-          return setBackendSyncBanner("danger", `PERLU TINDAKAN • ${conflicts.length} perubahan perlu diperiksa${detail} • v${APP_VERSION}`);
+          setBackendSyncBanner("danger", `PERLU TINDAKAN • ${conflicts.length} perubahan perlu diperiksa${detail} • v${APP_VERSION} `);
+          const link = document.createElement("a");
+          link.href = "periksa-stok.html";
+          link.target = "_blank";
+          link.rel = "noopener";
+          link.className = "btn btn-outline-danger btn-sm ms-2";
+          link.textContent = "Periksa Perubahan";
+          document.getElementById("backendSyncBanner").append(link);
+          return;
         }
         const view = document.querySelector(".view-section.active")?.id;
         if (!pending.length && (view === "productsView" || view === "cashierView") && ensureProductsFirstPage.lastError) {
@@ -2617,14 +2632,21 @@ const MDDRecovery176 = (() => {
         return !ensureProductsFirstPage.lastError && ensureProductsFirstPage.verifiedRows === state.products && state.products?.length > 0;
       }
 
-      async function requestModulePage(module, cursor = 0, limit = 300, updatedSince = "") {
+      async function requestModulePage(module, cursor = 0, limit = 300, updatedSince = "", paged = false) {
         const response = await requestProductionTransport("module", {
           module, cursor: String(cursor), limit: String(limit), updatedSince: String(updatedSince || ""),
-          ...(Number(cursor) === 0 && !updatedSince ? { snapshot: "full" } : {})
+          ...(!paged && Number(cursor) === 0 && !updatedSince ? { snapshot: "full" } : {})
         });
         const errors = requestModulePage.errors || (requestModulePage.errors = {});
         errors[module] = "";
         const invalid = (reason) => { errors[module] = reason; return false; };
+        // Large optional history uses the existing bounded backend pages. Never
+        // truncate or increase the backend full-snapshot safety limit.
+        if (!paged && module === "stockMoves" && Number(cursor) === 0 &&
+            response?.error === "SNAPSHOT_TOO_LARGE" &&
+            String(response.spreadsheetId || "") === EXPECTED_SPREADSHEET_ID) {
+          return requestModulePage(module, cursor, 500, updatedSince, true);
+        }
         if (!response?.ok) return invalid(response?.readError ||
           (["SNAPSHOT_REVISION_CHANGED", "SNAPSHOT_TOO_LARGE", "SNAPSHOT_CURSOR_INVALID"].includes(response?.error) ? response.error : "MODULE_SERVER_RESPONSE_INVALID"));
         if (String(response.spreadsheetId || "") !== EXPECTED_SPREADSHEET_ID) return invalid("MODULE_SCOPE_MISMATCH");
@@ -2734,7 +2756,9 @@ const MDDRecovery176 = (() => {
           let cursor = 0, pages = 0, snapshotRevision = "", expectedCount = null;
           const authoritative = new Map();
           do {
-            const page = pages === 0 ? firstPage : await requestModulePage(module, cursor, 300, "");
+            // Stop long history downloads when the user starts a local write.
+            if (pages > 0 && !await v182ReadApplyAllowed()) return fail(v182ReadApplyAllowed.lastReason || "READ_DEFERRED");
+            const page = pages === 0 ? firstPage : await requestModulePage(module, cursor, module === "stockMoves" ? 500 : 300, "");
             if (!page || !page.revision || !Number.isInteger(page.count) || page.count < 0) return fail(requestModulePage.errors?.[module] || "PAGE_RESPONSE_INVALID");
             if (expectedCount !== null && page.count !== expectedCount) return fail("COUNT_CHANGED");
             if (page.hasMore && (!Number.isInteger(page.next) || page.next <= cursor || !page.rows.length)) return false;
@@ -2917,7 +2941,7 @@ const MDDRecovery176 = (() => {
           v182ShowReadStatus();
           await updateSyncIndicator();
           // These optional masters must not delay finance readiness on mobile.
-          for (const module of ["stockMoves", "customers", "suppliers", "categories", "discounts", "packages", "employees"]) {
+          for (const module of ["customers", "suppliers", "categories", "discounts", "packages", "employees", "stockMoves"]) {
             const verified = syncModulesInBackground.verified || (syncModulesInBackground.verified = {});
             verified[module] = false;
             try {
@@ -5133,6 +5157,33 @@ const MDDRecovery176 = (() => {
         await saveStateDurable("Pending pembelian dibuat");
         renderAll();
       }
+      function planPurchaseStockChange(previousPurchase, items) {
+        // Editing an invoice changes stock by NEW quantity minus OLD quantity.
+        // Never clamp an intermediate reversal: some older stock may be sold.
+        const plan = new Map();
+        const add = (item, direction) => {
+          const id = String(item.productId || "");
+          const product = findProduct(id);
+          if (!product) throw new Error("Produk pembelian tidak ditemukan. Muat produk terbaru sebelum menyimpan.");
+          const qty = direction < 0 && item.primaryQty !== undefined && item.primaryQty !== null
+            ? Number(item.primaryQty) : Number(productQuantityInPrimary(product, item.qty, item.unit));
+          if (!Number.isFinite(qty) || qty <= 0) throw new Error("Jumlah pembelian wajib lebih dari nol dan menggunakan satuan yang valid.");
+          if (!plan.has(id)) plan.set(id, { product, delta: 0 });
+          plan.get(id).delta += direction * qty;
+        };
+        (previousPurchase?.items || []).forEach(item => add(item, -1));
+        (items || []).forEach(item => add(item, 1));
+        for (const entry of plan.values()) {
+          const current = Number(stockAkhirProduk(entry.product));
+          const incoming = Number(toNumber(entry.product.stockIn));
+          if (!Number.isFinite(current) || !Number.isFinite(incoming) || !Number.isFinite(entry.delta)) throw new Error("Stok produk belum valid. Periksa data produk sebelum menyimpan.");
+          const target = current + entry.delta;
+          if (target < -0.000001) throw new Error("Perubahan pembelian mengurangi stok melebihi stok tersedia untuk " + entry.product.name + ". Periksa faktur dan riwayat stok; jangan input ulang.");
+          entry.stock = Math.max(0, target);
+          entry.stockIn = Math.max(0, incoming + entry.delta);
+        }
+        return plan;
+      }
       let purchaseCheckoutBusy = false;
       async function checkoutPurchase(printAfterSave = false) {
         if (purchaseCheckoutBusy) return toast("Transaksi pembelian sedang diproses.");
@@ -5152,21 +5203,16 @@ const MDDRecovery176 = (() => {
         const isPaidPurchase = !isDebtPurchase;
         if (isPaidPurchase && isCashMethod(method) && toNumber(purchaseDraft.cashReceived) < total) return toast("Uang diterima kurang dari Total Transaksi.");
         if (isDpPurchase && (purchaseDraft.dp <= 0 || purchaseDraft.dp >= total)) return toast("DP harus lebih dari Rp 0 dan lebih kecil dari Total Transaksi.");
+        const previousPurchase = editingPurchaseId ? state.purchases.find((item) => item.id === editingPurchaseId) : null;
+        if (editingPurchaseId && !previousPurchase) return toast("Faktur pembelian yang akan diedit belum tersedia. Muat data terbaru sebelum menyimpan.");
+        let stockPlan;
+        try { stockPlan = planPurchaseStockChange(previousPurchase, purchaseCart); }
+        catch (error) { return toast(error.message); }
         purchaseCheckoutBusy = true;
         const writeCoreStateBefore = JSON.parse(JSON.stringify(state));
         operationSnapshot = JSON.parse(JSON.stringify(writeCoreStateBefore));
         const writeCoreCartBefore = structuredClone(purchaseCart);
-        const previousPurchase = editingPurchaseId ? state.purchases.find((item) => item.id === editingPurchaseId) : null;
         if (previousPurchase) {
-          (previousPurchase.items || []).forEach((item) => {
-            const product = findProduct(item.productId);
-            if (product) {
-              const restoredQty = toNumber(item.primaryQty ?? productQuantityInPrimary(product, item.qty, item.unit));
-              product.stockIn = Math.max(0, toNumber(product.stockIn) - restoredQty);
-              product.stock = Math.max(0, stockAkhirProduk(product) - restoredQty);
-              product.stockAkhir = product.stock;
-            }
-          });
           state.stockMoves.filter((move) => String(move.note || "").startsWith(`Pembelian ${previousPurchase.id}`)).forEach((move) => markExplicitDeletion("stockMoves", move.id));
           state.payments.filter((payment) => payment.refId === previousPurchase.id && payment.method === "DP Pembelian").forEach((payment) => markExplicitDeletion("payments", payment.id));
           state.stockMoves = state.stockMoves.filter((move) => !String(move.note || "").startsWith(`Pembelian ${previousPurchase.id}`));
@@ -5176,16 +5222,17 @@ const MDDRecovery176 = (() => {
         const paid = isDpPurchase ? purchaseDraft.dp : (isPaidPurchase ? total : 0);
         const due = Math.max(0, total - paid);
         const purchase = { id: previousPurchase?.id || uid("PUR"), createdAt: previousPurchase?.createdAt || new Date().toISOString(), invoiceNo: previousPurchase?.invoiceNo || purchaseDraft.invoiceNo, supplierInvoiceNo: purchaseDraft.supplierInvoiceNo, date: document.getElementById("purchaseDate").value, dueDate: purchaseDraft.dueDate, supplierId: purchaseDraft.supplierId, salesName: supplier.name || purchaseDraft.salesName, company: purchaseDraft.company || supplier.company || "", whatsapp: purchaseDraft.whatsapp || supplier.phone || "", items: structuredClone(purchaseCart), method, ongkir: purchaseDraft.ongkir, discount: purchaseDraft.discount, dp: purchaseDraft.dp, bankCharge: purchaseDraft.bankCharge, cashReceived: usesReceivedAmount(method) ? purchaseDraft.cashReceived : (isPaidPurchase ? total : 0), change: purchaseCashChange(), note: purchaseDraft.note, status: due > 0 ? "Hutang" : "Lunas", total, due, paid, returnAmount: previousPurchase?.returnAmount || 0 };
+        // All products were validated above before any local mutation.
+        for (const entry of stockPlan.values()) {
+          entry.product.stock = entry.stock;
+          entry.product.stockAkhir = entry.stock;
+          entry.product.stockIn = entry.stockIn;
+        }
         purchase.items.forEach((item) => {
           const p = findProduct(item.productId);
           if (p) {
-            const previousStock = stockAkhirProduk(p);
-            const primaryQty = productQuantityInPrimary(p, item.qty, item.unit);
-            item.primaryQty = primaryQty;
-            p.stockIn = toNumber(p.stockIn) + primaryQty;
+            item.primaryQty = productQuantityInPrimary(p, item.qty, item.unit);
             p.stockOut = toNumber(p.stockOut);
-            p.stock = previousStock + primaryQty;
-            p.stockAkhir = p.stock;
             // Transaksi pembelian hanya memperbarui Harga Beli/HPP. Harga Jual
             // 1 dan Harga Jual 2 adalah keputusan penjualan dan tidak boleh
             // berubah akibat pemilihan harga pada menu Purchase.
@@ -5202,7 +5249,7 @@ const MDDRecovery176 = (() => {
           purchaseCart = writeCoreCartBefore;
           purchaseCheckoutBusy = false;
           renderAll();
-          toast("PEMBELIAN BELUM TERSIMPAN. Data dikembalikan; silakan coba Simpan lagi.");
+          toast(error?.stockConflict ? error.message : "PEMBELIAN BELUM TERSIMPAN. Data dikembalikan; silakan coba Simpan lagi.");
           return;
         }
         editingPurchaseId = "";

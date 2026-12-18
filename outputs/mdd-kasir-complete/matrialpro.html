@@ -860,7 +860,7 @@ const MDDReadCache = (() => {
       const PENDING_SYNC_STORAGE_KEY = "mdd_pending_sync_v1";
       const SYNC_ENVIRONMENT = new URLSearchParams(location.search).get("environment") === "staging" ? "staging" : "production";
       const STAGING_ENDPOINT_KEY = "mdd_sync_v2_staging_endpoint";
-      const APP_VERSION = 193;
+      const APP_VERSION = 194;
 /* One audited pre-write stock rejection. Never a general conflict reset. */
 const MDDRecovery176 = (() => {
   const command = '4b56f78e-6945-4947-a7fe-4b78f0318d29';
@@ -1925,6 +1925,117 @@ const MDDRecovery176 = (() => {
         return marker;
       }
 
+      const BAT194 = Object.freeze({
+        command: "4675c654442028c1b76cabec8df7fdb4b8131dd39d89e5674a85ee6460dc50b8",
+        product: "PRO-F79ACAB2-0D4",
+        move: "STK-Z4V6E",
+        ids: ["e73b924ee210d5df8c3ab7f1e13b061e5c5213e954222425469a1bc5e580fd9c", "cd7f89f8dee4f68f29a76c0c1a0d8d342c446d3d3a83a5435cf668bd0477e2be", "447a84343ed90e3f669bc92786565b95aec292291cd57286c6356a2d14e2f035"]
+      });
+      let bat194Busy = false;
+      async function bat194Identity(rows) {
+        if (rows.length !== 3) return null;
+        const hash = async value => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(value || ""))))]
+          .map(b => b.toString(16).padStart(2, "0")).join("");
+        const command = rows[0].commandId;
+        if (rows.some(r => r.commandId !== command) || await hash(command) !== BAT194.command) return null;
+        const hashed = await Promise.all(rows.map(async r => [await hash(r.operationId), r.operationId]));
+        const ids = BAT194.ids.map(h => hashed.find(x => x[0] === h)?.[1]);
+        return ids.every(Boolean) ? { command, ids } : null;
+      }
+      function bat194Ready(rows, identity) {
+        return !!identity && rows.length === 3 && identity.ids.every((id, i) => {
+          const r = rows.find(x => x.operationId === id);
+          return r && r.status === "conflict" && r.commandId === identity.command
+            && r.entity === (i === 0 ? "stockMoves" : "products")
+            && r.entityId === (i === 0 ? BAT194.move : BAT194.product)
+            && r.type === (i === 2 ? "stock_delta" : "upsert")
+            && (i !== 0 || (r.payload?.row?.productId === BAT194.product && Number(r.payload.row.difference) === -210
+              && Number(r.payload.row.physicalStock) === 0))
+            && (i !== 2 || (r.payload?.productId === BAT194.product && Number(r.payload.delta) === -210
+              && Number(r.payload.localBaseStock) === 210 && Number(r.payload.localTargetStock) === 0));
+        });
+      }
+      function bat194ReceiptOk(receipt, identity) {
+        return receipt?.ok === true && Array.isArray(receipt.conflicts) && receipt.conflicts.length === 3
+          && identity.ids.every(id => receipt.conflicts.includes(id))
+          && ["acknowledged","permanent","pending","retryable"].every(key => Array.isArray(receipt[key]) && !receipt[key].length);
+      }
+      async function bat194Commit(newRows, now, identity) {
+        const db = await syncOutbox.open();
+        // Retain originals and enqueue the replacement in one IndexedDB commit.
+        // Recheck the entire active queue inside the same cross-tab transaction.
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction("operations", "readwrite");
+          const store = tx.objectStore("operations");
+          const req = store.getAll();
+          req.onsuccess = () => {
+            const active = req.result.filter(row => ["pending", "sending", "failed", "conflict"].includes(row.status));
+            if (!bat194Ready(active, identity) || req.result.some(row => row.resolvedBy === "batako-194-replacement")) {
+              tx.abort();
+              return;
+            }
+            for (const row of active) store.put({ ...row, status: "retired", resolvedBy: "batako-194-replacement",
+              retainedForAudit: true, retiredAt: now, replacementCommandId: newRows[0]?.commandId || "" });
+            for (const row of newRows) store.add(row);
+          };
+          tx.oncomplete = () => resolve();
+          tx.onabort = tx.onerror = () => reject(new Error("Antrean berubah atau penyimpanan gagal. Tidak ada perubahan yang diterapkan."));
+        });
+      }
+      async function bat194Resolve() {
+        if (bat194Busy || session?.role !== "Owner" || SYNC_ENVIRONMENT !== "production" || !outboxReady) return;
+        if (!confirm("Catat hasil hitung fisik Batako Hitam (11608): 0 pcs? Lanjutkan hanya jika tidak ada stok masuk/keluar sejak dihitung dan tidak ada perangkat lain yang sedang mengubah batako.")) return;
+        bat194Busy = true;
+        try {
+          await updateSyncIndicator();
+          if (!await verifyActiveBackend()) throw new Error("Server belum dapat diverifikasi.");
+          const conflicts = await syncOutbox.list(["conflict"], 4);
+          const identity = await bat194Identity(conflicts);
+          if (!bat194Ready(conflicts, identity)) throw new Error("Tiga konflik Batako pada perangkat ini tidak cocok.");
+          const receipt = await requestGoogleWorkspaceJsonp("acknowledgement", { operationIds: identity.ids.join(",") }, { timeoutMs: 60000 });
+          if (!bat194ReceiptOk(receipt, identity)) throw new Error("Status tiga operasi di server belum terkonfirmasi.");
+          const response = await requestProductionTransport("products");
+          const rows = response?.data?.products;
+          const found = Array.isArray(rows) ? rows.filter(row => row.id === BAT194.product && String(row.code) === "11608") : [];
+          const product = found[0];
+          const stock = product?.stock;
+          if (!response?.ok || response.spreadsheetId !== EXPECTED_SPREADSHEET_ID || found.length !== 1 ||
+              product.active === false || product.name !== "Batako Hitam" || !Number.isFinite(stock) ||
+              Number(product.stockAkhir) !== stock || ![0,140].includes(stock) ||
+              (stock === 140 && (Number(product.stockIn) !== 830 || Number(product.stockOut) !== 2767))) {
+            throw new Error("Stok atau identitas di server sudah berubah. Jangan lanjutkan sebelum hitung fisik diperiksa ulang.");
+          }
+          if (session?.role !== "Owner" || isSyncing || isPulling || modalSubmitting ||
+              document.getElementById("formModal")?.classList.contains("show")) throw new Error("Tutup formulir dan tunggu proses lain selesai.");
+          const now = new Date().toISOString();
+          const moveId = "STK-" + MDDSyncV2.operationId();
+          const context = { deviceId: syncDeviceId, commandId: MDDSyncV2.operationId(), baseRevision: String(receipt.revision || ""),
+            commandType: "Stok opname Batako Hitam — pemulihan v194", ...operationActorContext() };
+          const move = { id: moveId, number: "OPN-" + moveId, date: today(), productId: BAT194.product, sku: "11608",
+            productName: "Batako Hitam", unit: product.unit || "Pcs", type: "Opname", systemStock: stock,
+            physicalStock: 0, difference: -stock, qty: -stock, note: "Hasil hitung fisik 0 pcs; pengganti edit saldo yang ditolak server." };
+          const replacement = stock === 0 ? [] : [
+            MDDSyncV2.makeOperation("stock_delta", "products", BAT194.product, { productId: BAT194.product,
+              delta: -stock, localBaseStock: stock, localTargetStock: 0, reason: "Stok opname Batako Hitam" }, context),
+            MDDSyncV2.makeOperation("upsert", "stockMoves", moveId, { row: move, base: null }, context)
+          ];
+          await bat194Commit(replacement, now, identity);
+          // Apply a targeted optimistic view, with durable operations as the source of intent.
+          state.products = state.products.filter(row => row.id !== BAT194.product).concat({
+            ...product, stock: 0, stockAkhir: 0, stockOut: Number(product.stockOut || 0) + stock
+          });
+          state.stockMoves = state.stockMoves.filter(row => row.id !== BAT194.move);
+          if (replacement.length) state.stockMoves.unshift(move);
+          operationSnapshot = JSON.parse(JSON.stringify(state));
+          ensureProductsFirstPage.verifiedRows = null;
+          persistStateCacheAfterDurableWrite();
+          if (replacement.length) queueGoogleWorkspaceSync();
+          else void retryUnverifiedReadModels();
+          toast(replacement.length ? "Opname Batako 0 pcs tersimpan di perangkat. Tunggu konfirmasi server." : "Stok server sudah 0 pcs. Aplikasi sedang memverifikasi ulang.");
+        } catch (error) { toast(error.message || "Pemulihan belum bisa dilakukan."); }
+        finally { bat194Busy = false; await updateSyncIndicator(); }
+      }
+
       async function updateSyncIndicator(forcedStatus) {
         if (!document.getElementById("backendSyncBanner")) return;
         if (!navigator.onLine) return setBackendSyncBanner("secondary", "OFFLINE");
@@ -1947,6 +2058,16 @@ const MDDRecovery176 = (() => {
           link.className = "btn btn-outline-danger btn-sm ms-2";
           link.textContent = "Periksa Perubahan";
           document.getElementById("backendSyncBanner").append(link);
+          if (session?.role === "Owner" && SYNC_ENVIRONMENT === "production" && !pending.length && bat194Ready(conflicts, await bat194Identity(conflicts).catch(() => null))) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "btn btn-danger btn-sm ms-2";
+            button.disabled = bat194Busy;
+            button.textContent = bat194Busy ? "Memeriksa server…" : "Selesaikan Batako (0 pcs)";
+            button.onclick = () => void bat194Resolve();
+            document.getElementById("backendSyncBanner").append(button);
+          }
+
           return;
         }
         const view = document.querySelector(".view-section.active")?.id;
